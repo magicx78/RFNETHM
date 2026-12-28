@@ -107,10 +107,14 @@ Userspace, wenn der Kernel `timer` nicht anbietet. Damit sollte die LED die
 CCU-Zustände ohne Änderung an RFNETHM zeigen (mit RFNETHM noch nicht am Gerät
 geprüft).
 
-Neuere OpenCCU-Versionen bieten für die Modul-LED außerdem freie Farben und
-eine einstellbare Helligkeit. HB-RF-ETH überträgt pro Farbe nur an oder aus
-(Typ 3, ein Bit je Farbe). Über RFNETHM sind deshalb nur die acht
-Mischfarben aus Rot, Grün und Blau möglich, keine Zwischenstufen.
+Die freien Farben und die Helligkeit der Modul-LED in neueren
+OpenCCU-Versionen gelten nicht für HB-RF-ETH: Die LED kann dort je Farbe nur
+an oder aus (Typ 3, ein Bit je Farbe). `hss_led` zeigt deshalb die nächste der
+acht Grundfarben und ignoriert die Helligkeit
+([PR #350](https://github.com/OpenCCU/OpenCCU-Base/pull/350)); der Regler in
+der WebUI ist ausgegraut
+([PR #473](https://github.com/OpenCCU/OpenCCU-Base/pull/473)). Das ist kein
+Fehler von RFNETHM.
 
 ### Hardware-Test und Status
 

@@ -476,3 +476,6 @@ qclass:
         sendto(sock, buf, p, 0, (struct sockaddr *)&src, slen);
     }
 }
+
+bool net_is_ethernet(void) { return false; }
+const char *net_ifkey(void) { return "WIFI_STA_DEF"; }

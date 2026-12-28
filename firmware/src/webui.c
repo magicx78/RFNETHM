@@ -17,17 +17,19 @@
 #include "esp_log.h"
 #include "esp_system.h"
 #include "esp_app_desc.h"
+#include "esp_app_format.h"
 #include "esp_ota_ops.h"
 #include "esp_timer.h"
 #include "esp_heap_caps.h"
 #include "esp_core_dump.h"
 #include "esp_partition.h"
 #include "esp_flash.h"
-#include "esp_app_desc.h"
 #include "nvs.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include <string.h>
+#include <strings.h>
+#include <stdlib.h>
 #include <inttypes.h>
 
 static const char *TAG = "webui";
@@ -68,11 +70,55 @@ static void auth_get_token(char *out, size_t cap)
     nvs_close(h);
 }
 
+// Schutz gegen fremde Webseiten (CSRF).  Ohne Token sind die schreibenden
+// Endpoints im LAN offen, aber keine fremde Seite im Browser des Users soll
+// sie auslösen können.  Browser schicken bei POST/DELETE einen Origin-Header;
+// zeigt er auf einen anderen Host, verlangen wir einen eigenen Header.  Den
+// kann eine fremde Seite nicht setzen, weil der Browser vorher per OPTIONS
+// fragt und RFNETHM darauf nicht zustimmt.  Die WebUI schickt ihn immer mit
+// (klappt auch hinter einem Reverse-Proxy), curl & Co. senden keinen Origin.
+static bool cross_site_blocked(httpd_req_t *req)
+{
+    size_t olen = httpd_req_get_hdr_value_len(req, "Origin");
+    if (olen == 0) return false;
+    if (httpd_req_get_hdr_value_len(req, "X-RFNETHM")    > 0 ||
+        httpd_req_get_hdr_value_len(req, "X-Auth-Token") > 0) return false;
+
+    char origin[160], host[128];
+    if (httpd_req_get_hdr_value_str(req, "Origin", origin, sizeof(origin)) != ESP_OK ||
+        httpd_req_get_hdr_value_str(req, "Host",   host,   sizeof(host))   != ESP_OK) {
+        return true;
+    }
+    const char *p = strstr(origin, "://");
+    return !p || strcasecmp(p + 3, host) != 0;
+}
+
+// Vergleich ohne vorzeitigen Abbruch, damit die Antwortzeit nichts über den
+// Token verrät.
+static bool token_equal(const char *a, const char *b)
+{
+    size_t la = strlen(a), lb = strlen(b);
+    unsigned diff = (unsigned)(la ^ lb);
+    for (size_t i = 0; i < la; i++) {
+        diff |= (unsigned)((uint8_t)a[i] ^ (uint8_t)b[lb ? i % lb : 0]);
+    }
+    return diff == 0;
+}
+
+// Torwächter für alle schreibenden Endpoints und den Coredump-Download.
 // Liefert ESP_OK wenn (a) kein Auth aktiv oder (b) Header matchen.
-// Bei Mismatch: 401-Response gesendet, ESP_FAIL zurück.  Handler MUSS
+// Sonst: 401- bzw. 403-Response gesendet, ESP_FAIL zurück.  Handler MUSS
 // in dem Fall sofort returnen.
 static esp_err_t require_auth_or_401(httpd_req_t *req)
 {
+    if (cross_site_blocked(req)) {
+        ESP_LOGW(TAG, "cross-site request to %s blocked", req->uri);
+        httpd_resp_set_status(req, "403 Forbidden");
+        httpd_resp_set_type(req, "application/json");
+        httpd_resp_send(req, "{\"error\":\"cross-site request\"}", HTTPD_RESP_USE_STRLEN);
+        return ESP_FAIL;
+    }
+
     char saved[AUTH_TOKEN_MAX];
     auth_get_token(saved, sizeof(saved));
     if (saved[0] == '\0') return ESP_OK;   // auth nicht aktiv
@@ -83,15 +129,49 @@ static esp_err_t require_auth_or_401(httpd_req_t *req)
     if (e != ESP_OK || header[0] == '\0') {
         httpd_resp_set_status(req, "401 Unauthorized");
         httpd_resp_set_type(req, "application/json");
-        httpd_resp_send(req, "{\"error\":\"missing X-Auth-Token\"}", 32);
+        httpd_resp_send(req, "{\"error\":\"missing X-Auth-Token\"}", HTTPD_RESP_USE_STRLEN);
         return ESP_FAIL;
     }
-    if (strcmp(header, saved) != 0) {
+    if (!token_equal(header, saved)) {
         httpd_resp_set_status(req, "401 Unauthorized");
         httpd_resp_set_type(req, "application/json");
-        httpd_resp_send(req, "{\"error\":\"invalid token\"}", 25);
+        httpd_resp_send(req, "{\"error\":\"invalid token\"}", HTTPD_RESP_USE_STRLEN);
         return ESP_FAIL;
     }
+    return ESP_OK;
+}
+
+// ───── Request-Body lesen ───────────────────────────────────────────────
+
+// httpd bedient alle Verbindungen aus EINEM Task.  Ein Client, der mitten im
+// Upload verstummt, darf ihn nicht beliebig lange festhalten.
+#define RECV_MAX_TIMEOUTS  3   // je recv_wait_timeout Sekunden
+
+// httpd_req_recv() mit begrenzten Timeout-Wiederholungen.
+static int recv_some(httpd_req_t *req, char *buf, size_t len)
+{
+    int r = HTTPD_SOCK_ERR_TIMEOUT;
+    for (int i = 0; i < RECV_MAX_TIMEOUTS && r == HTTPD_SOCK_ERR_TIMEOUT; i++) {
+        r = httpd_req_recv(req, buf, len);
+    }
+    return r;
+}
+
+// Liest den Body als NUL-terminierten String (zu lange Bodies werden gekürzt).
+// Bei Abbruch: 408 gesendet, ESP_FAIL.
+static esp_err_t recv_body_or_fail(httpd_req_t *req, char *buf, size_t cap)
+{
+    size_t total = 0;
+    while (total < cap - 1) {
+        int r = recv_some(req, buf + total, cap - 1 - total);
+        if (r == 0) break;
+        if (r < 0) {
+            httpd_resp_send_err(req, HTTPD_408_REQ_TIMEOUT, "body incomplete");
+            return ESP_FAIL;
+        }
+        total += (size_t)r;
+    }
+    buf[total] = '\0';
     return ESP_OK;
 }
 
@@ -231,7 +311,7 @@ static esp_err_t h_status(httpd_req_t *req)
     int64_t rx_age_us = bs.rx_last_us  > 0 ? (esp_timer_get_time() - bs.rx_last_us) : -1;
 
     // System-Health: min_free_heap, largest contiguous block, num tasks,
-    // engste Stack-HWM (in words; <256 = WARN).
+    // engste Stack-HWM (ESP-IDF liefert Bytes; <256 = WARN).
     size_t      free_now    = esp_get_free_heap_size();
     size_t      min_free    = esp_get_minimum_free_heap_size();
     size_t      largest     = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
@@ -271,7 +351,7 @@ static esp_err_t h_status(httpd_req_t *req)
     int n = snprintf(buf, sizeof(buf),
         "{"
           "\"fw\":{\"version\":\"%s\",\"built\":\"%s\"},"
-          "\"net\":{\"up\":%s,\"ssid\":\"%s\",\"ip\":\"%s\","
+          "\"net\":{\"type\":\"%s\",\"up\":%s,\"ssid\":\"%s\",\"ip\":\"%s\","
                   "\"ap\":%s,\"host\":\"%s\"},"
           "\"src\":{\"active\":\"%s\"},"
           "\"usb\":{\"connected\":%s,\"boot\":%s,\"tag\":\"%s\","
@@ -297,10 +377,14 @@ static esp_err_t h_status(httpd_req_t *req)
                    "\"hello\":%u,\"aes\":%u,\"reject\":%u},"
           "\"sys\":{\"uptime_s\":%u,\"free_heap\":%u,\"min_free_heap\":%u,"
                    "\"largest_block\":%u,\"tasks\":%u,"
-                   "\"stack_min_name\":\"%s\",\"stack_min_words\":%u,"
+                   "\"stack_min_name\":\"%s\",\"stack_min_bytes\":%u,"
+                   // Alter, falsch benannter Schlüssel (war immer Bytes),
+                   // bleibt für bestehende Auswertungen.
+                   "\"stack_min_words\":%u,"
                    "\"coredump\":%s,\"reset_reason\":\"%s\"}"
         "}",
         FW_VERSION_STRING, FW_BUILD_DATE,
+        net_is_ethernet() ? "eth" : "wifi",
         net_is_connected() ? "true" : "false", ssid_esc, net_ip_str(),
         net_is_ap_mode() ? "true" : "false", net_hostname(),
         active_src,
@@ -352,7 +436,7 @@ static esp_err_t h_status(httpd_req_t *req)
         (unsigned)ls.app_send_rejected,
         (unsigned)(esp_log_timestamp() / 1000),
         (unsigned)free_now, (unsigned)min_free, (unsigned)largest,
-        (unsigned)ntasks, tightest_name, (unsigned)tightest,
+        (unsigned)ntasks, tightest_name, (unsigned)tightest, (unsigned)tightest,
         coredump_present ? "true" : "false",
         reset_reason_str(esp_reset_reason()));
 
@@ -406,16 +490,7 @@ static esp_err_t h_wifi(httpd_req_t *req)
 {
     if (require_auth_or_401(req) != ESP_OK) return ESP_FAIL;
     char body[256];
-    int  total = 0;
-    while (total < (int)sizeof(body) - 1) {
-        int r = httpd_req_recv(req, body + total, sizeof(body) - 1 - total);
-        if (r <= 0) {
-            if (r == HTTPD_SOCK_ERR_TIMEOUT) continue;
-            break;
-        }
-        total += r;
-    }
-    body[total] = '\0';
+    if (recv_body_or_fail(req, body, sizeof(body)) != ESP_OK) return ESP_FAIL;
 
     char ssid[33] = {0}, pass[65] = {0};
     if (json_field(body, "ssid", ssid, sizeof(ssid)) != 0 || ssid[0] == '\0') {
@@ -440,7 +515,7 @@ static esp_err_t h_wifi(httpd_req_t *req)
     ESP_LOGW(TAG, "saved WiFi creds via WebUI (ssid='%s')", ssid);
 
     httpd_resp_set_type(req, "application/json");
-    return httpd_resp_send(req, "{\"saved\":true}", 14);
+    return httpd_resp_send(req, "{\"saved\":true}", HTTPD_RESP_USE_STRLEN);
 }
 
 static const char *authmode_str(uint8_t a)
@@ -508,24 +583,15 @@ static esp_err_t h_auth_status(httpd_req_t *req)
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_send(req,
         tok[0] ? "{\"enabled\":true}" : "{\"enabled\":false}",
-        tok[0] ? 16 : 17);
+        HTTPD_RESP_USE_STRLEN);
 }
 
 static esp_err_t h_auth_token_post(httpd_req_t *req)
 {
     if (require_auth_or_401(req) != ESP_OK) return ESP_FAIL;
 
-    char body[128] = {0};
-    int total = 0;
-    while (total < (int)sizeof(body) - 1) {
-        int r = httpd_req_recv(req, body + total, sizeof(body) - 1 - total);
-        if (r <= 0) {
-            if (r == HTTPD_SOCK_ERR_TIMEOUT) continue;
-            break;
-        }
-        total += r;
-    }
-    body[total] = '\0';
+    char body[128];
+    if (recv_body_or_fail(req, body, sizeof(body)) != ESP_OK) return ESP_FAIL;
 
     char newtok[AUTH_TOKEN_MAX] = {0};
     if (json_field(body, "token", newtok, sizeof(newtok)) != 0 || newtok[0] == '\0') {
@@ -546,7 +612,7 @@ static esp_err_t h_auth_token_post(httpd_req_t *req)
     }
     ESP_LOGW(TAG, "auth: token set (len=%u)", (unsigned)strlen(newtok));
     httpd_resp_set_type(req, "application/json");
-    return httpd_resp_send(req, "{\"enabled\":true,\"saved\":true}", 28);
+    return httpd_resp_send(req, "{\"enabled\":true,\"saved\":true}", HTTPD_RESP_USE_STRLEN);
 }
 
 static esp_err_t h_auth_token_delete(httpd_req_t *req)
@@ -562,7 +628,7 @@ static esp_err_t h_auth_token_delete(httpd_req_t *req)
     nvs_close(h);
     ESP_LOGW(TAG, "auth: token cleared");
     httpd_resp_set_type(req, "application/json");
-    return httpd_resp_send(req, "{\"enabled\":false,\"cleared\":true}", 32);
+    return httpd_resp_send(req, "{\"enabled\":false,\"cleared\":true}", HTTPD_RESP_USE_STRLEN);
 }
 
 static esp_err_t h_wifi_reset(httpd_req_t *req)
@@ -574,7 +640,7 @@ static esp_err_t h_wifi_reset(httpd_req_t *req)
         return ESP_FAIL;
     }
     httpd_resp_set_type(req, "application/json");
-    httpd_resp_send(req, "{\"reset\":true,\"reboot\":true}", 28);
+    httpd_resp_send(req, "{\"reset\":true,\"reboot\":true}", HTTPD_RESP_USE_STRLEN);
     xTaskCreate(delayed_reboot_task, "reboot-cred", 2048, NULL, 5, NULL);
     return ESP_OK;
 }
@@ -593,17 +659,8 @@ static esp_err_t h_wifi_reset(httpd_req_t *req)
 static esp_err_t h_source_uart_reset(httpd_req_t *req)
 {
     if (require_auth_or_401(req) != ESP_OK) return ESP_FAIL;
-    char body[128] = {0};
-    int  total = 0;
-    while (total < (int)sizeof(body) - 1) {
-        int r = httpd_req_recv(req, body + total, sizeof(body) - 1 - total);
-        if (r <= 0) {
-            if (r == HTTPD_SOCK_ERR_TIMEOUT) continue;
-            break;
-        }
-        total += r;
-    }
-    body[total] = '\0';
+    char body[128];
+    if (recv_body_or_fail(req, body, sizeof(body)) != ESP_OK) return ESP_FAIL;
 
     bool hold_in_bl = json_field_truthy(body, "hold_in_bl");
 
@@ -631,7 +688,7 @@ static esp_err_t h_source_usb_reset(httpd_req_t *req)
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_send(req,
         "{\"status\":\"unsupported\",\"reason\":\"USB-Stick hat keinen GPIO-Reset am ESP32-Side\"}",
-        87);
+        HTTPD_RESP_USE_STRLEN);
 }
 
 // Unsigned-Zahl aus einem flachen JSON-Body ("hold_ms":5000 oder "5000").
@@ -657,17 +714,8 @@ static uint32_t json_field_uint(const char *in, const char *key, uint32_t def)
 static esp_err_t h_led(httpd_req_t *req)
 {
     if (require_auth_or_401(req) != ESP_OK) return ESP_FAIL;
-    char body[128] = {0};
-    int  total = 0;
-    while (total < (int)sizeof(body) - 1) {
-        int r = httpd_req_recv(req, body + total, sizeof(body) - 1 - total);
-        if (r <= 0) {
-            if (r == HTTPD_SOCK_ERR_TIMEOUT) continue;
-            break;
-        }
-        total += r;
-    }
-    body[total] = '\0';
+    char body[128];
+    if (recv_body_or_fail(req, body, sizeof(body)) != ESP_OK) return ESP_FAIL;
 
     uint32_t hold_ms = json_field_uint(body, "hold_ms", HM_LED_HOLD_DEFAULT_MS);
     hm_led_test(json_field_truthy(body, "r"),
@@ -692,17 +740,9 @@ static esp_err_t h_led(httpd_req_t *req)
 // POST /api/bridge/master  body: {"sink":"hbrfeth"|"rawuart"|"hmu"|"auto"}
 static esp_err_t h_bridge_master(httpd_req_t *req)
 {
-    char body[128] = {0};
-    int  total = 0;
-    while (total < (int)sizeof(body) - 1) {
-        int r = httpd_req_recv(req, body + total, sizeof(body) - 1 - total);
-        if (r <= 0) {
-            if (r == HTTPD_SOCK_ERR_TIMEOUT) continue;
-            break;
-        }
-        total += r;
-    }
-    body[total] = '\0';
+    if (require_auth_or_401(req) != ESP_OK) return ESP_FAIL;
+    char body[128];
+    if (recv_body_or_fail(req, body, sizeof(body)) != ESP_OK) return ESP_FAIL;
 
     char sink_id[BRIDGE_SINK_ID_MAXLEN] = {0};
     if (json_field(body, "sink", sink_id, sizeof(sink_id)) != 0) {
@@ -781,7 +821,7 @@ static esp_err_t h_reboot(httpd_req_t *req)
 {
     if (require_auth_or_401(req) != ESP_OK) return ESP_FAIL;
     httpd_resp_set_type(req, "application/json");
-    httpd_resp_send(req, "{\"rebooting\":true}", 18);
+    httpd_resp_send(req, "{\"rebooting\":true}", HTTPD_RESP_USE_STRLEN);
     xTaskCreate(delayed_reboot_task, "reboot", 2048, NULL, 5, NULL);
     return ESP_OK;
 }
@@ -816,8 +856,11 @@ static esp_err_t h_ota(httpd_req_t *req)
     ESP_LOGW(TAG, "OTA: writing to '%s' (size %u, content_len %d)",
              upd->label, (unsigned)upd->size, req->content_len);
 
+    // Sektorweise beim Schreiben löschen: OTA_SIZE_UNKNOWN löscht vorab den
+    // ganzen 3-MB-Slot und blockiert den Flash (und damit alle Tasks, die
+    // Code aus dem Flash brauchen) mehrere Sekunden am Stück.
     esp_ota_handle_t h = 0;
-    esp_err_t err = esp_ota_begin(upd, OTA_SIZE_UNKNOWN, &h);
+    esp_err_t err = esp_ota_begin(upd, OTA_WITH_SEQUENTIAL_WRITES, &h);
     if (err != ESP_OK) {
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "ota_begin");
         return ESP_FAIL;
@@ -838,9 +881,8 @@ static esp_err_t h_ota(httpd_req_t *req)
     int  written   = 0;
     while (remaining > 0) {
         int chunk = remaining > (int)sizeof(buf) ? (int)sizeof(buf) : remaining;
-        int r = httpd_req_recv(req, buf, chunk);
+        int r = recv_some(req, buf, (size_t)chunk);
         if (r <= 0) {
-            if (r == HTTPD_SOCK_ERR_TIMEOUT) continue;
             esp_ota_abort(h);
             httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "recv error");
             return ESP_FAIL;
@@ -861,6 +903,18 @@ static esp_err_t h_ota(httpd_req_t *req)
                              (unsigned)new_d->magic_word);
                     httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
                                         "not an ESP image (magic mismatch)");
+                    return ESP_FAIL;
+                }
+                // Falsches Ziel (z.B. S3-Image auf dem P4) sofort und mit
+                // klarer Meldung ablehnen statt erst in esp_ota_end().
+                const esp_image_header_t *ih = (const esp_image_header_t *)hdr_buf;
+                if (ih->chip_id != CONFIG_IDF_FIRMWARE_CHIP_ID) {
+                    esp_ota_abort(h);
+                    ESP_LOGE(TAG, "OTA: image is for chip_id %u, this is %u",
+                             (unsigned)ih->chip_id,
+                             (unsigned)CONFIG_IDF_FIRMWARE_CHIP_ID);
+                    httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
+                                        "image is for a different chip");
                     return ESP_FAIL;
                 }
                 snprintf(new_version, sizeof(new_version), "%.*s",
@@ -976,6 +1030,8 @@ static esp_err_t h_tasks(httpd_req_t *req)
 // damit der nächste Crash sauber überschrieben werden kann.
 static esp_err_t h_coredump_get(httpd_req_t *req)
 {
+    // Ein Coredump enthält Stacks, also evtl. Token oder AES-Keys.
+    if (require_auth_or_401(req) != ESP_OK) return ESP_FAIL;
     size_t addr = 0, size = 0;
     if (!s_coredump_present) {
         httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "no coredump");
@@ -1014,6 +1070,7 @@ static esp_err_t h_coredump_get(httpd_req_t *req)
 
 static esp_err_t h_coredump_delete(httpd_req_t *req)
 {
+    if (require_auth_or_401(req) != ESP_OK) return ESP_FAIL;
     esp_err_t e = esp_core_dump_image_erase();
     if (e != ESP_OK) {
         char msg[64];
@@ -1023,7 +1080,7 @@ static esp_err_t h_coredump_delete(httpd_req_t *req)
     }
     s_coredump_present = false;
     httpd_resp_set_type(req, "application/json");
-    return httpd_resp_send(req, "{\"erased\":true}", 15);
+    return httpd_resp_send(req, "{\"erased\":true}", HTTPD_RESP_USE_STRLEN);
 }
 
 // ───── /api/update/check — Online-Update-Verfügbarkeits-Check ──────────
@@ -1082,7 +1139,7 @@ esp_err_t webui_init(uint16_t port)
     // Stress-Test 2026-05-25 hat den vorigen Default-7 unter Connect-Storm
     // als HTTP-Server-Killer identifiziert.
     cfg.max_open_sockets = 4;
-    cfg.recv_wait_timeout = 30;
+    cfg.recv_wait_timeout = 10;   // × RECV_MAX_TIMEOUTS in recv_some()
     cfg.send_wait_timeout = 30;
     // IDF-Default-Stack 4096 reicht für h_ota nicht: 1024 B Recv-Buffer auf
     // dem Stack + esp_ota_write (flash-erase + verify) + lwIP-Pfad.

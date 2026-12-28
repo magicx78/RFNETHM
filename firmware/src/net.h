@@ -81,6 +81,14 @@ typedef struct {
 
 esp_err_t net_scan(net_scan_entry_t *out, size_t cap, size_t *got);
 
+// True auf Zielen mit kabelgebundenem Backend (net_ethernet.c).  Die WebUI
+// blendet damit die WLAN-Bedienung aus.
+bool net_is_ethernet(void);
+
+// esp_netif-ifkey der Schnittstelle, über die RFNETHM erreichbar ist
+// ("ETH_DEF" bzw. "WIFI_STA_DEF").
+const char *net_ifkey(void);
+
 // Löscht NVS-Creds (wifi_ssid/wifi_pass).  Beim nächsten Boot triggert
 // das den Captive-AP-Fallback.
 esp_err_t net_clear_creds(void);

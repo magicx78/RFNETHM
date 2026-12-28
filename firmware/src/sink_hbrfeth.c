@@ -35,6 +35,8 @@ static const char *TAG = "sink-hb";
 #define KA_TIMEOUT_US      5000000ULL
 #define KA_OUT_PERIOD_US   1000000ULL
 
+#define EMIT_MAX_PACKET    1472   // UDP-Nutzlast ohne IP-Fragmentierung
+
 typedef struct {
     bool      connected;
     bool      started;
@@ -168,8 +170,10 @@ static void led_local_update_locked(bool after_timeout)
 static void emit_typed(uint32_t ip, uint16_t port, uint8_t type, uint8_t cnt,
                        const uint8_t *payload, size_t plen)
 {
-    uint8_t buf[1500];
-    if (plen + 4 > sizeof(buf)) return;
+    // Puffer nach Bedarf: Keepalives laufen im esp_timer-Task, dessen Stack
+    // für pauschale 1500 Byte plus lwIP-Pfad knapp ist.
+    if (plen + 4 > EMIT_MAX_PACKET) return;
+    uint8_t buf[plen + 4];
     buf[0] = type;
     buf[1] = cnt;
     if (plen) memcpy(buf + 2, payload, plen);
@@ -226,6 +230,17 @@ static void handle_packet(const uint8_t *data, size_t len, uint32_t ip, uint16_t
     uint8_t       cnt     = data[1];   // mutable for counter_override
     const uint8_t *payload = data + 2;
     size_t        plen    = len - 4;
+
+    // CONNECT prüfen, BEVOR find_or_create() eine bestehende Session derselben
+    // IP verdrängt.  Sonst trennt ein kaputtes CONNECT die laufende
+    // Verbindung und hinterlässt einen Slot ohne Antwort.
+    if (type == T_CONNECT &&
+        !(plen == 1 && payload[0] == 1) &&
+        !(plen == 2 && payload[0] == 2)) {
+        ESP_LOGW(TAG, "malformed CONNECT ignored (len=%u ver=%u)",
+                 (unsigned)plen, plen ? payload[0] : 0);
+        return;
+    }
 
     xSemaphoreTake(S.mtx, portMAX_DELAY);
 

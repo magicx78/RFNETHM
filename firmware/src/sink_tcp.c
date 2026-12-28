@@ -3,6 +3,7 @@
 #include "sink_tcp.h"
 #include "bridge.h"
 #include "net.h"
+#include "sock_util.h"
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -20,7 +21,6 @@ typedef struct {
     uint32_t  ip;
     uint16_t  port;
     bool      active;
-    TaskHandle_t task;
 } tcp_client_t;
 
 static struct {
@@ -86,7 +86,6 @@ static void client_task(void *arg)
     close_client(c);
     xSemaphoreGive(S.mtx);
     ESP_LOGI(TAG, "client task exit");
-    c->task = NULL;
     vTaskDelete(NULL);
 }
 
@@ -142,10 +141,9 @@ static void accept_task(void *arg)
             continue;
         }
 
-        // TCP_NODELAY + SO_KEEPALIVE for the new client too.
+        // TCP_NODELAY + keepalive for the new client too.
         setsockopt(cs, IPPROTO_TCP, TCP_NODELAY, &opt, sizeof(opt));
-        int ka = 1;
-        setsockopt(cs, SOL_SOCKET, SO_KEEPALIVE, &ka, sizeof(ka));
+        sock_enable_keepalive(cs);
 
         // Non-blocking RX would be nicer, but blocking + recv-loop is
         // simpler and safe with a per-client task.
@@ -174,7 +172,12 @@ static void accept_task(void *arg)
 
         char name[32];
         snprintf(name, sizeof(name), "tcp_cli_%d", cs);
-        xTaskCreate(client_task, name, 4096, slot, 4, &slot->task);
+        if (xTaskCreate(client_task, name, 4096, slot, 4, NULL) != pdPASS) {
+            ESP_LOGE(TAG, "client_task spawn failed");
+            xSemaphoreTake(S.mtx, portMAX_DELAY);
+            close_client(slot);
+            xSemaphoreGive(S.mtx);
+        }
     }
 }
 

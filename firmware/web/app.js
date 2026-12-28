@@ -2,6 +2,46 @@
 
 const $ = (id) => document.getElementById(id);
 
+// ============ API-Zugriff ============
+// Alle schreibenden Aufrufe laufen hierüber.  X-RFNETHM weist sie als eigene
+// WebUI aus (die Firmware lehnt fremde Webseiten ab, siehe
+// cross_site_blocked() in webui.c).  Ist ein Wartungs-Token gesetzt, wird er
+// einmal abgefragt und bis zum Schließen des Tabs gemerkt.
+const TOKEN_KEY = "rfnethm-token";
+let apiTokenMem = "";
+function getToken() {
+  try { return sessionStorage.getItem(TOKEN_KEY) || apiTokenMem; } catch (e) { return apiTokenMem; }
+}
+function setToken(t) {
+  apiTokenMem = t;
+  try { t ? sessionStorage.setItem(TOKEN_KEY, t) : sessionStorage.removeItem(TOKEN_KEY); } catch (e) {}
+}
+function askToken(wrong) {
+  const t = prompt((wrong ? "Token abgelehnt. " : "") + "Wartungs-Token für dieses Gerät:");
+  if (t) setToken(t.trim());
+  return !!t;
+}
+async function apiFetch(url, opts) {
+  for (let attempt = 0; ; attempt++) {
+    const o = Object.assign({}, opts);
+    o.headers = Object.assign({ "X-RFNETHM": "1" }, o.headers);
+    const token = getToken();
+    if (token) o.headers["X-Auth-Token"] = token;
+    const r = await fetch(url, o);
+    if (r.status !== 401 || attempt >= 2) return r;
+    setToken("");
+    if (!askToken(!!token)) return r;
+  }
+}
+// Vor großen Uploads: Die Firmware lehnt ohne Token ab, bevor sie den Body
+// liest, und der Browser meldet dann nur einen Verbindungsabbruch.
+async function ensureToken() {
+  const r = await fetch("/api/auth/status", { cache: "no-store" });
+  if (!r.ok) return true;
+  const j = await r.json();
+  return !j.enabled || !!getToken() || askToken(false);
+}
+
 function fmtUptime(sec) {
   sec = sec | 0;
   const d = Math.floor(sec / 86400);
@@ -72,14 +112,18 @@ function setActiveSource(active) {
   uartPill.classList.toggle("on", active === "uart");
 }
 
-function setNetMode(ap) {
+function setNetMode(ap, eth) {
   const el = $("st-net-mode");
   el.classList.remove("sta", "ap");
-  if (ap) { el.classList.add("ap");  el.textContent = "AP"; }
+  if (eth)     { el.classList.add("sta"); el.textContent = "LAN"; }
+  else if (ap) { el.classList.add("ap");  el.textContent = "AP"; }
   else    { el.classList.add("sta"); el.textContent = "STA"; }
 }
 
+let tickBusy = false;
 async function tick() {
+  if (tickBusy) return;
+  tickBusy = true;
   try {
     const r = await fetch("/api/status", { cache: "no-store" });
     if (!r.ok) throw new Error("status " + r.status);
@@ -98,10 +142,10 @@ async function tick() {
       heapEl.textContent = "heap " + fmtBytes(j.sys.free_heap) + " / min " + fmtBytes(j.sys.min_free_heap);
       heapEl.classList.toggle("brand-heap-low", j.sys.min_free_heap < 16 * 1024);
     }
-    if (j.sys.stack_min_words !== undefined) {
+    if (j.sys.stack_min_bytes !== undefined) {
       const stEl = $("brand-stack");
-      stEl.textContent = "stk " + (j.sys.stack_min_name || "?") + ":" + j.sys.stack_min_words + "w";
-      stEl.classList.toggle("brand-stack-low", j.sys.stack_min_words < 256);
+      stEl.textContent = "stk " + (j.sys.stack_min_name || "?") + ":" + j.sys.stack_min_bytes + " B";
+      stEl.classList.toggle("brand-stack-low", j.sys.stack_min_bytes < 256);
     }
     if (j.sys.coredump !== undefined) {
       const cdEl = $("brand-coredump");
@@ -131,9 +175,13 @@ async function tick() {
     setActiveSource(j.src && j.src.active);
 
     // Net tile
-    setNetMode(!!j.net.ap);
+    // Ethernet-Ziel (ESP32-P4): WLAN- und USB-Teile gibt es dort nicht.
+    const eth = j.net.type === "eth";
+    document.body.classList.toggle("target-eth", eth);
+    setNetMode(!!j.net.ap, eth);
     $("st-ip").textContent       = j.net.ip || "0.0.0.0";
-    $("st-ssid").textContent     = "SSID " + (j.net.ssid || "(none)");
+    $("st-ssid").textContent     = eth ? "Ethernet (RJ45, DHCP)"
+                                       : "SSID " + (j.net.ssid || "(none)");
     $("st-host").textContent     = j.net.host || "—";
     if (j.net.ap) {
       $("st-net-state").textContent = "Captive AP";
@@ -263,6 +311,8 @@ async function tick() {
   } catch (e) {
     setStateBadge(null);
     $("brand-uptime").textContent = "API offline";
+  } finally {
+    tickBusy = false;
   }
 }
 
@@ -348,7 +398,7 @@ async function connectWifi() {
   }
   msg.textContent = "speichere…";
   try {
-    const r = await fetch("/api/wifi", {
+    const r = await apiFetch("/api/wifi", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ ssid, pass })
@@ -356,7 +406,7 @@ async function connectWifi() {
     if (!r.ok) throw new Error("HTTP " + r.status);
     msg.className = "modal-msg ok";
     msg.textContent = "gespeichert — Reboot in 1 s, danach Connect zu " + ssid;
-    setTimeout(() => fetch("/api/reboot", { method: "POST" }).catch(() => {}), 1000);
+    setTimeout(() => apiFetch("/api/reboot", { method: "POST" }).catch(() => {}), 1000);
   } catch (e) {
     msg.className = "modal-msg error";
     msg.textContent = "Fehler: " + e.message;
@@ -370,7 +420,7 @@ async function resetWifi() {
   msg.className = "modal-msg";
   msg.textContent = "lösche Creds…";
   try {
-    const r = await fetch("/api/wifi/reset", { method: "POST" });
+    const r = await apiFetch("/api/wifi/reset", { method: "POST" });
     if (!r.ok) throw new Error("HTTP " + r.status);
     msg.className = "modal-msg ok";
     msg.textContent = "Creds gelöscht — Reboot in den AP-Mode…";
@@ -385,8 +435,8 @@ $("btn-wifi-reset").addEventListener("click", resetWifi);
 $("btn-reboot").addEventListener("click", async () => {
   if (!confirm("RFNETHM neu starten?")) return;
   try {
-    await fetch("/api/reboot", { method: "POST" });
-    $("badge-state").textContent = "rebooting…";
+    const r = await apiFetch("/api/reboot", { method: "POST" });
+    $("badge-state").textContent = r.ok ? "rebooting…" : "Reboot abgelehnt (" + r.status + ")";
   } catch (e) { /* expected — connection drops */ }
 });
 
@@ -399,7 +449,8 @@ $("ota-form").addEventListener("submit", async (ev) => {
   if (!file) { msg.classList.add("error"); msg.textContent = "keine Datei"; return; }
   msg.textContent = "uploade " + fmtBytes(file.size) + "…";
   try {
-    const r = await fetch("/api/ota", {
+    if (!await ensureToken()) { msg.textContent = "abgebrochen"; return; }
+    const r = await apiFetch("/api/ota", {
       method: "POST",
       headers: { "Content-Type": "application/octet-stream" },
       body: file
@@ -410,11 +461,13 @@ $("ota-form").addEventListener("submit", async (ev) => {
       msg.textContent = "OK — " + (j.bytes || file.size) + " B geschrieben, Reboot…";
     } else {
       msg.classList.add("error");
-      msg.textContent = "OTA fehlgeschlagen (" + r.status + ")";
+      const why = (await r.text().catch(() => "")).slice(0, 120);
+      msg.textContent = "OTA fehlgeschlagen (" + r.status + ")" + (why ? ": " + why : "");
     }
   } catch (e) {
     msg.classList.add("error");
-    msg.textContent = "OTA-Fehler: " + e.message;
+    msg.textContent = "OTA-Fehler: " + e.message + (getToken() ? " (Token falsch?)" : "");
+    setToken("");
   }
 });
 
@@ -424,14 +477,17 @@ const tabPanes = { stats: $("tab-stats"), console: $("tab-console") };
 function activateTab(name) {
   tabBtns.forEach(b => b.classList.toggle("active", b.dataset.tab === name));
   Object.entries(tabPanes).forEach(([k, el]) => el.classList.toggle("active", k === name));
-  if (name === "console") logTickSoon();
+  logActive = (name === "console");
+  if (logActive) logTickSoon();
 }
 tabBtns.forEach(b => b.addEventListener("click", () => activateTab(b.dataset.tab)));
 
 // ============ Debug-Console (Polling /api/log?since=N) ============
 let logSeq = 0;
 let logTimer = null;
-let logPaused = false;
+let logStarted = false;    // Platzhaltertext schon entfernt?
+let logActive = false;     // nur pollen, solange der Tab offen ist
+let logBusy   = false;
 const logPane    = $("console-pane");
 const logState   = $("console-state");
 const logInfo    = $("console-info");
@@ -471,27 +527,29 @@ function appendLine(seq, ts, msg) {
 }
 
 async function logTick() {
-  if (logPaused) { logTimer = setTimeout(logTick, 1500); return; }
+  logTimer = null;
+  if (!logActive || logBusy) return;
+  logBusy = true;
+  let delay = 1000;
   try {
     const r = await fetch("/api/log?since=" + logSeq, { cache: "no-store" });
     if (!r.ok) throw new Error("HTTP " + r.status);
     const j = await r.json();
 
-    if (logSeq === 0 && j.head > 0) {
-      // First poll: clear placeholder, ask for the buffer-window-tail.
-      logPane.textContent = "";
-      logSeq = Math.max(0, j.oldest);
-      // We'll get the actual lines on the next iteration; loop fast.
-      setTimeout(logTick, 50);
-      return;
-    }
-
-    if (j.lines && j.lines.length) {
-      for (const e of j.lines) appendLine(e.seq, e.ts, e.msg);
-      logSeq = j.head;
-      if (logScroll.checked) logPane.scrollTop = logPane.scrollHeight;
+    if (j.head < logSeq) {
+      // Gerät hat neu gestartet, der Ring zählt wieder ab 0.
+      logSeq = 0;
+      delay = 50;
     } else {
-      logSeq = j.head;
+      if (!logStarted) { logPane.textContent = ""; logStarted = true; }
+      for (const e of j.lines) appendLine(e.seq, e.ts, e.msg);
+      // Eine Antwort fasst nur rund 7 KB.  Hinter der letzten gelieferten
+      // Zeile weitermachen, nicht bei head, sonst fehlt der Rest.
+      if (j.lines.length) {
+        logSeq = j.lines[j.lines.length - 1].seq + 1;
+        if (logScroll.checked) logPane.scrollTop = logPane.scrollHeight;
+        if (logSeq < j.head) delay = 50;
+      }
     }
     setLogState("live", "live · seq " + j.head);
     logInfo.className = "config-msg";
@@ -500,11 +558,13 @@ async function logTick() {
     setLogState("dead", "API offline");
     logInfo.className = "config-msg error";
     logInfo.textContent = "Fehler: " + e.message;
+  } finally {
+    logBusy = false;
   }
-  logTimer = setTimeout(logTick, 1000);
+  if (logActive && !logTimer) logTimer = setTimeout(logTick, delay);
 }
 function logTickSoon() {
-  if (logTimer) return;
+  if (logTimer || logBusy) return;
   logTimer = setTimeout(logTick, 50);
 }
 
@@ -516,7 +576,7 @@ $("btn-log-clear").addEventListener("click", () => {
 async function postTxMaster(value) {
   window.__tx_master_pending = true;
   try {
-    const r = await fetch("/api/bridge/master", {
+    const r = await apiFetch("/api/bridge/master", {
       method:  "POST",
       headers: { "Content-Type": "application/json" },
       body:    JSON.stringify({ sink: value })
@@ -560,7 +620,7 @@ function renderLed(led) {
 async function postLed(next) {
   window.__led_pending = true;
   try {
-    const r = await fetch("/api/led", {
+    const r = await apiFetch("/api/led", {
       method:  "POST",
       headers: { "Content-Type": "application/json" },
       body:    JSON.stringify(Object.assign({ hold_ms: 5000 }, next))
@@ -582,9 +642,29 @@ $("st-hb-led").addEventListener("click", (ev) => {
   postLed(next);
 });
 
-// Initial + interval
+// ============ Coredump-Download ============
+// Per fetch statt Link, weil ein Link den Token-Header nicht mitschickt.
+$("brand-coredump").addEventListener("click", async (ev) => {
+  ev.preventDefault();
+  try {
+    const r = await apiFetch("/api/coredump", { cache: "no-store" });
+    if (!r.ok) { alert("Coredump nicht abrufbar (" + r.status + ")"); return; }
+    const m = /filename="([^"]+)"/.exec(r.headers.get("Content-Disposition") || "");
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(await r.blob());
+    a.download = m ? m[1] : "coredump.elf";
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+  } catch (e) {
+    alert("Coredump nicht abrufbar: " + e.message);
+  }
+});
+
+// Initial + interval.  Im Hintergrund-Tab pausieren, das entlastet den
+// httpd (maximal vier Verbindungen).
 tick();
-setInterval(tick, 2000);
+setInterval(() => { if (!document.hidden) tick(); }, 2000);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) tick(); });
 // Console-Tab-Polling startet nur wenn der Tab aktiviert ist (s.o.).
 
 // ───── Online-Update-Check ─────────────────────────────────────────────
@@ -600,6 +680,7 @@ async function checkForUpdate(forceRefresh) {
     const j = await r.json();
     const el = $("brand-update");
     if (!el) return;
+    if (j.state === "disabled") clearInterval(updateTimer);   // kein Release-Kanal (P4)
     if (j.update_available && j.available) {
       el.textContent = "⬆ v" + j.available;
       el.title = `Neuere Firmware v${j.available} verfügbar (aktuell v${j.current}). Klick öffnet den Webflasher.`;
@@ -612,7 +693,7 @@ async function checkForUpdate(forceRefresh) {
 // Initial-Check kurz nach Boot warten (WiFi muss up sein), dann
 // periodisch alle 6 h.
 setTimeout(() => checkForUpdate(true), 2500);
-setInterval(() => checkForUpdate(true), 6 * 60 * 60 * 1000);
+const updateTimer = setInterval(() => checkForUpdate(true), 6 * 60 * 60 * 1000);
 
 // ───── Theme-Toggle ─────────────────────────────────────────────────────
 // Inline-Script im <head> setzt data-theme schon vor dem ersten Paint

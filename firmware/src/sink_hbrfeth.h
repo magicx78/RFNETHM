@@ -17,7 +17,7 @@
 //     1  Disconnect (host → modul)
 //     2  KeepAlive  (1 Hz host → modul, 5 s timeout; modul auch out 1 Hz)
 //     3  LED        (1 Byte: Bit0 rot, Bit1 grün, Bit2 blau → RPI-RF-MOD-LED, hm_led.h)
-//     4  Reset      (we ignore)
+//     4  Reset      (Reset-Puls am UART-Modul, source_uart_recover_after_hbrfeth_reset)
 //     5  StartConn  (Type-7-Frames werden erst nach diesem Type weitergeleitet)
 //     6  StopConn   (gegenteil)
 //     7  Frame      (raw HMUARTLGW 0xfd-binary frame)

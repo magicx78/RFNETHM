@@ -105,7 +105,7 @@ static void current_source_state(char *active, size_t active_cap,
 // Helper: service-add + instance-name in einem Schritt; Fehler werden
 // einmal pro Fail geloggt statt silent verschluckt.
 static void add_service(const char *type, const char *proto, uint16_t port,
-                        const mdns_txt_item_t *txt, size_t ntxt,
+                        mdns_txt_item_t *txt, size_t ntxt,
                         const char *instance)
 {
     esp_err_t err = mdns_service_add(NULL, type, proto, port, txt, ntxt);
@@ -188,13 +188,14 @@ static void register_services(void)
              net_hostname(), active, tag, radio, boot_s);
 }
 
-// STA-IPv4 holen.  Liefert 0 wenn netif (noch) keine Adresse hat.
-static uint32_t sta_ipv4(void)
+// Eigene IPv4 holen (Ethernet auf dem P4, WLAN-STA auf dem S3).  Liefert 0
+// wenn das netif (noch) keine Adresse hat.
+static uint32_t own_ipv4(void)
 {
-    esp_netif_t *sta = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
-    if (!sta) return 0;
+    esp_netif_t *nif = esp_netif_get_handle_from_ifkey(net_ifkey());
+    if (!nif) return 0;
     esp_netif_ip_info_t info = {0};
-    if (esp_netif_get_ip_info(sta, &info) != ESP_OK) return 0;
+    if (esp_netif_get_ip_info(nif, &info) != ESP_OK) return 0;
     return info.ip.addr;
 }
 
@@ -204,7 +205,7 @@ static uint32_t sta_ipv4(void)
 // bleibt `rfnethm-XXXX.local`.
 static void update_short_alias(void)
 {
-    uint32_t ip = sta_ipv4();
+    uint32_t ip = own_ipv4();
     if (!ip) return;
     if (s_alias_added && ip == s_alias_ip) return;
 

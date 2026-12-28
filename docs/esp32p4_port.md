@@ -4,7 +4,7 @@ Der P4-Port nutzt den RPI-RF-MOD über den 40-Pin-Header und das onboard IP101-E
 
 ## Firmware bauen und flashen (Windows)
 
-Benötigt wird ESP-IDF 5.5.5 mit installierten Tools. Im ESP-IDF-PowerShell-Terminal im Repository:
+Benötigt wird ESP-IDF 5.5.x mit installierten Tools (geprüft mit 5.5.5 und 5.5.7). Im ESP-IDF-PowerShell-Terminal im Repository:
 
 ```powershell
 cd firmware
@@ -28,6 +28,7 @@ cd firmware
 | 36 | GPIO46 | Modul-LED rot (Ausgang, 1 = an) |
 | 38 | GPIO27 | Modul-LED grün (Ausgang, 1 = an) |
 | 40 | GPIO45 | Modul-LED blau (Ausgang, 1 = an); am DEV-KIT zugleich SD-Karten-Power-Enable (Q1), ohne SD-Karte folgenlos |
+| 12 | — | Reset des HM-MOD-RPI-PCB, auf dem P4 nicht unterstützt (seit v0.20.0 wird GPIO16 nicht mehr angesteuert, er ist am DEV-KIT die SDIO-Leitung D2 zum ESP32-C6) |
 | 32 | GPIO54 | Modul-Taster (BTN) — nicht angesteuert; am DEV-KIT ist GPIO54 der ESP32-C6-Enable |
 
 Die Firmware konfiguriert UART1 mit 115200 Baud. Die Belegung ist für den Header des DEV-KIT bestimmt.
@@ -100,12 +101,16 @@ Prüfen lässt sich das auf dem CCU-Host mit
 tritt das Problem auf.
 
 Abhilfe bringt der neue `hss_led` aus OpenCCU-Base
-([PR #59](https://github.com/OpenCCU/OpenCCU-Base/pull/59), seit 2026-09-27
-im Hauptzweig von OpenCCU). Er setzt die Helligkeit direkt und blinkt im
-Userspace, wenn der Kernel `timer` nicht anbietet. Er ist im ersten
-OpenCCU-Release nach 3.89.11.20260919 zu erwarten; ab dann sollte die LED
-die CCU-Zustände ohne Änderung an RFNETHM zeigen (mit RFNETHM noch nicht
-getestet).
+([PR #59](https://github.com/OpenCCU/OpenCCU-Base/pull/59)), enthalten ab
+OpenCCU 3.89.14.20261121. Er setzt die Helligkeit direkt und blinkt im
+Userspace, wenn der Kernel `timer` nicht anbietet. Damit sollte die LED die
+CCU-Zustände ohne Änderung an RFNETHM zeigen (mit RFNETHM noch nicht am Gerät
+geprüft).
+
+Neuere OpenCCU-Versionen bieten für die Modul-LED außerdem freie Farben und
+eine einstellbare Helligkeit. HB-RF-ETH überträgt pro Farbe nur an oder aus
+(Typ 3, ein Bit je Farbe). Über RFNETHM sind deshalb nur die acht
+Mischfarben aus Rot, Grün und Blau möglich, keine Zwischenstufen.
 
 ### Hardware-Test und Status
 

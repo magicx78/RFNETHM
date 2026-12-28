@@ -99,7 +99,7 @@ Mehrfach-Schreiber abgesichert (erster Sender bekommt den Stick für
   Betrieb Ethernet und die Hohlbuchsenversorgung verwenden; USB nach dem
   Flashen abziehen und nicht als parallele Stromversorgung verwenden.
 - **LAN-Kabel** zum Router oder Switch mit DHCP.
-- Zum Bauen und Flashen unter Windows: **ESP-IDF 5.5.5** und das mitgelieferte
+- Zum Bauen und Flashen unter Windows: **ESP-IDF 5.5.x** (geprüft mit 5.5.7) und das mitgelieferte
   Skript `firmware/build_p4.ps1`. Die genaue Folge steht unter
   [P4 bauen und flashen](#p4-bauen-und-flashen).
 
@@ -112,7 +112,8 @@ Flash-Anleitungen stehen weiter unten im Abschnitt
 
 ## P4 bauen und flashen
 
-Die P4-Firmware wird unter Windows mit ESP-IDF **5.5.5** gebaut. Installiere
+Die P4-Firmware wird unter Windows mit ESP-IDF **5.5.x** gebaut (geprüft mit
+5.5.5 und 5.5.7). Installiere
 ESP-IDF einschließlich der zugehörigen Tools und öffne das
 ESP-IDF-PowerShell-Terminal. Im Repository ausführen:
 
@@ -129,6 +130,11 @@ das RPI-RF-MOD benötigt 5 V auf Header-Pin 2 oder 4. Das Board per RJ45 an
 ein Netzwerk mit DHCP anschließen. Die vom Router vergebene IP-Adresse
 öffnet das WebUI. Die genaue Header-Belegung und die einfache
 Zwei-Pin-Anpassung stehen in [docs/esp32p4_port.md](docs/esp32p4_port.md).
+
+Spätere Updates gehen ohne USB-Kabel: in der WebUI unter **OTA-Update** die
+Datei `firmware/build-esp32p4/rfnethm.bin` hochladen. Images für einen anderen
+Chip (etwa das S3-Image) lehnt RFNETHM ab. Einen Online-Update-Hinweis gibt es
+auf dem P4 nicht, weil `install.busware.de` nur S3-Images ausliefert.
 
 Danach die Server-Seite konfigurieren:
    - piVCCU / RaspberryMatic: `hb_rf_eth.ko` mit der IP des RFNETHM laden
@@ -150,39 +156,33 @@ Das S3-Ziel lässt sich über den **Browser-Webflasher** unter
 flashen und danach per OTA aktualisieren. WLAN wird auf dem S3-Ziel über
 Improv-Serial oder den Captive-AP-Fallback eingerichtet.
 
-### Vorgebackene S3-Binaries (Flash via esptool)
+### S3-Images von Hand flashen (esptool)
 
-Für CLI-Nutzer, die keinen Web-Serial-fähigen Browser haben oder den
-Flash skripten wollen, liegen unter [`webflasher/`](webflasher/) im
-Repo dieselben Images, die auch der Webflasher serviert:
+Die Images liegen nicht in diesem Repository. Wer ohne Webflasher arbeiten
+will, bekommt sie von
+[`https://install.busware.de/rfnethm/`](https://install.busware.de/rfnethm/);
+die aktuelle Version steht dort in `manifest.json`.
 
-- **`webflasher/factory_rfnethm_esp32s3.bin`** — Komplett-Image
-  (bootloader + partition-table + ota_data + Applikation).  Erst-Flash
-  für ein jungfräuliches oder anders belegtes ESP32-S3.
-- **`webflasher/firmware_rfnethm_esp32s3.bin`** — nur die Applikation
-  (offset `0x10000`).  Für OTA-Updates über die WebUI, oder als
-  gezielter Re-Flash auf bereits provisioniertes Gerät.
-
-Image-Inhalt ist deckungsgleich mit dem aktuellen Release-Tag und der
-Version, die der Webflasher unter
-[`https://install.busware.de/rfnethm/`](https://install.busware.de/rfnethm/)
-ausliefert (siehe `webflasher/manifest.json`).
+- **`factory_rfnethm_esp32s3.bin`** — Komplett-Image (bootloader +
+  partition-table + ota_data + Applikation) für den Erst-Flash.
+- **`firmware_rfnethm_esp32s3.bin`** — nur die Applikation (offset
+  `0x10000`), für OTA-Updates über die WebUI oder einen Re-Flash.
 
 ```sh
 # 1) Erst-Flash via USB (ESP32-S3 im Download-Mode — BOOT-Button halten,
 #    RESET kurz, BOOT loslassen).  Port-Pfad gegebenenfalls anpassen.
 esptool.py --chip esp32s3 --port /dev/ttyACM0 --baud 921600 \
-    write_flash 0x0 webflasher/factory_rfnethm_esp32s3.bin
+    write_flash 0x0 factory_rfnethm_esp32s3.bin
 
 # 2) OTA-Update via WebUI (empfohlen sobald das Gerät im Netz ist —
 #    kein Druck auf BOOT-Button nötig, keine USB-Verbindung):
-curl -X POST --data-binary @webflasher/firmware_rfnethm_esp32s3.bin \
+curl -X POST --data-binary @firmware_rfnethm_esp32s3.bin \
     http://rfnethm-XXXX.local/api/ota
 
 # 3) Reiner Re-Flash der Anwendung über USB (ohne Partition-Tabelle
 #    anzufassen — z.B. wenn nur ein neuer Build aufgespielt werden soll):
 esptool.py --chip esp32s3 --port /dev/ttyACM0 --baud 921600 \
-    write_flash 0x10000 webflasher/firmware_rfnethm_esp32s3.bin
+    write_flash 0x10000 firmware_rfnethm_esp32s3.bin
 ```
 
 `esptool.py` liegt bei PlatformIO bei (`~/.platformio/penv/bin/esptool.py`)
@@ -205,10 +205,27 @@ gesetzt hat; ein Klick auf einen der drei Punkte schaltet die Farbe für 5 s
 zum Test um (`POST /api/led`), danach übernimmt wieder die CCU. WLAN-
 Provisioning gehört zum ESP32-S3-Ziel.
 
+**Wartungs-Token (optional).** Ohne Token kann jeder im LAN die schreibenden
+Funktionen nutzen (OTA, Reboot, TX-Master, LED-Test, Coredump). Mit Token
+verlangt RFNETHM ihn dafür; die WebUI fragt ihn dann einmal pro Tab ab:
+
+```sh
+# setzen (ändern: bisherigen Token als X-Auth-Token mitschicken)
+curl -X POST http://rfnethm.local/api/auth/token -d '{"token":"mein-token"}'
+# benutzen
+curl -X POST -H 'X-Auth-Token: mein-token' http://rfnethm.local/api/reboot
+# entfernen
+curl -X DELETE -H 'X-Auth-Token: mein-token' http://rfnethm.local/api/auth/token
+```
+
+Aufrufe, die eine fremde Webseite im Browser auslöst, lehnt RFNETHM immer ab,
+auch ohne Token.
+
 > Falls mehrere RFNETHM-Sticks am gleichen LAN hängen: `rfnethm.local`
 > wird von beiden gleichzeitig beworben — welcher tatsächlich antwortet,
 > hängt vom mDNS-Race ab.  Wer eindeutig ansprechen will, nimmt
 > `rfnethm-XXXX.local`.
+
 Light- und Dark-Theme sind per Toggle in der Headbar umschaltbar, die
 Wahl wird pro Browser persistiert; ohne explizite Wahl folgt das
 Theme der OS-Präferenz (`prefers-color-scheme`).
@@ -269,8 +286,8 @@ aus dessen Bestandsplattform-Dokumentation.
   OpenCCU bis 3.89.11 auf Home Assistant OS schickt nur „aus“, weil dem
   HAOS-Kernel die LED-Trigger `timer` und `default-on` fehlen, die
   `hss_led` 2.3 braucht. Die LED bleibt dort auch bei Alarm- und
-  Servicemeldungen dunkel, bis ein OpenCCU-Release mit dem neuen `hss_led`
-  erscheint (Details in
+  Servicemeldungen dunkel. Ab OpenCCU 3.89.14 ist der neue `hss_led`
+  enthalten, der ohne diese Trigger auskommt (Details in
   [docs/esp32p4_port.md](docs/esp32p4_port.md#rgb-led-des-rpi-rf-mod)).
   Seit v0.19.0 setzt RFNETHM den letzten CCU-Zustand selbst wieder, wenn
   `hb_rf_eth.ko` die Session nach einem Keepalive-Timeout oder einem

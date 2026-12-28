@@ -126,7 +126,7 @@ static void source_supervisor_task(void *arg)
 //
 // Heap-Low-Schwelle: 16 KB.  Bei Unterschreiten ein WARN-Log.
 #define HEAP_LOW_WARN_BYTES   (16 * 1024)
-#define STACK_LOW_WARN_WORDS  (256)   // 256 words ≈ 1 KB freier Stack
+#define STACK_LOW_WARN_BYTES  (256)   // ESP-IDF meldet die HWM in Bytes, nicht Words
 
 static void log_health_line(void)
 {
@@ -153,7 +153,7 @@ static void log_health_line(void)
                  (unsigned)ntasks);
     }
 
-    ESP_LOGI(TAG, "health: heap free=%u min=%u largest=%u | tasks=%u tightest='%s' hwm=%u words",
+    ESP_LOGI(TAG, "health: heap free=%u min=%u largest=%u | tasks=%u tightest='%s' hwm=%u bytes",
              (unsigned)free_now, (unsigned)min_free, (unsigned)largest,
              (unsigned)ntasks, tightest_name, (unsigned)tightest_hwm);
 
@@ -161,9 +161,9 @@ static void log_health_line(void)
         ESP_LOGW(TAG, "health: min_free_heap %u < %u — heap pressure detected",
                  (unsigned)min_free, (unsigned)HEAP_LOW_WARN_BYTES);
     }
-    if (tightest_hwm < STACK_LOW_WARN_WORDS) {
-        ESP_LOGW(TAG, "health: task '%s' stack HWM %u words < %u — stack growth seen",
-                 tightest_name, (unsigned)tightest_hwm, (unsigned)STACK_LOW_WARN_WORDS);
+    if (tightest_hwm < STACK_LOW_WARN_BYTES) {
+        ESP_LOGW(TAG, "health: task '%s' stack HWM %u bytes < %u — stack growth seen",
+                 tightest_name, (unsigned)tightest_hwm, (unsigned)STACK_LOW_WARN_BYTES);
     }
 
     // Coredump-Check entfernt aus der Health-Loop:
@@ -217,7 +217,11 @@ void app_main(void)
     bridge_attach_sink(sink_debug_get(), "debug");
 
     // Net-Infra immer, STA nur mit Creds.  Auch ohne Creds: ESP_OK.
-    net_init();
+    esp_err_t net_err = net_init();
+    if (net_err != ESP_OK) {
+        ESP_LOGE(TAG, "net_init failed: %s - no network until reboot",
+                 esp_err_to_name(net_err));
+    }
 
     // Improv-Serial-Window — armed 120 s, lauscht auf UART0/CH343P.
 #if !CONFIG_IDF_TARGET_ESP32P4
@@ -279,7 +283,8 @@ void app_main(void)
         sink_tcp_stats_t ts;      sink_tcp_get_stats(&ts);
         sink_hbrfeth_stats_t hs;  sink_hbrfeth_get_stats(&hs);
         source_t *cur = bridge_get_source();
-        const char *active = (cur == s_src_usb) ? "usb"
+        const char *active = (cur == NULL)       ? "(none)"
+                            : (cur == s_src_usb)  ? "usb"
                             : (cur == s_src_uart) ? "uart"
                             :                       "(none)";
         ESP_LOGI(TAG, "stats: active=%s bridge rx=%u/%u tx=%u drop=%u sinks=%u | "

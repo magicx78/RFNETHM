@@ -4,8 +4,10 @@
 #include "hmu_frame.h"
 #include "version.h"
 #include "bridge.h"
+#include "net.h"
 #include "source_usb.h"
 #include "source_uart.h"
+#include "sock_util.h"
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -95,7 +97,6 @@ typedef struct {
     uint32_t            ip;
     uint16_t            port;
     bool                active;
-    TaskHandle_t        task;
     host_mode_t         host;
     hmu_decoder_t       dec;
     esp_timer_handle_t  hello_timer;
@@ -792,6 +793,11 @@ static void close_client(hmu_client_t *c)
         c->sock = -1;
     }
     c->active = false;
+    // Offene ACKs verwerfen, sonst bekäme sie der nächste Client, der
+    // denselben Slot erbt.
+    for (int i = 0; i < PENDING_ACK_SLOTS; i++) {
+        if (S.pending[i].client == c) S.pending[i].active = false;
+    }
     S.stats.total_disconnects++;
     S.stats.active_clients--;
 }
@@ -831,7 +837,6 @@ static void client_task(void *arg)
     xSemaphoreTake(S.mtx, portMAX_DELAY);
     close_client(c);
     xSemaphoreGive(S.mtx);
-    c->task = NULL;
     vTaskDelete(NULL);
 }
 
@@ -857,6 +862,7 @@ static void accept_task(void *arg)
         // Problem.
         struct timeval snd_to = { .tv_sec = 0, .tv_usec = 100000 };
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &snd_to, sizeof(snd_to));
+        sock_enable_keepalive(fd);
 
         xSemaphoreTake(S.mtx, portMAX_DELAY);
         hmu_client_t *c = find_free_slot();
@@ -878,10 +884,12 @@ static void accept_task(void *arg)
         xSemaphoreGive(S.mtx);
 
         BaseType_t r = xTaskCreate(client_task, "hmu-cli", 6144,
-                                    c, 5, &c->task);
+                                    c, 5, NULL);
         if (r != pdPASS) {
             ESP_LOGE(TAG, "client_task spawn failed");
+            xSemaphoreTake(S.mtx, portMAX_DELAY);
             close_client(c);
+            xSemaphoreGive(S.mtx);
         }
     }
 }
@@ -950,8 +958,16 @@ static const struct sink_ops s_ops = {
 
 static void init_identity_from_mac(void)
 {
+    // Der ESP32-P4 hat keine WLAN-MAC: esp_read_mac(ESP_MAC_WIFI_STA) schlägt
+    // dort fehl, und jedes Gerät hieße HMID 000000 / Serial RFNH000000.
     uint8_t mac[6] = {0};
-    esp_read_mac(mac, ESP_MAC_WIFI_STA);
+    esp_err_t err = esp_read_mac(mac, net_is_ethernet() ? ESP_MAC_ETH
+                                                        : ESP_MAC_WIFI_STA);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "esp_read_mac failed (%s) - using factory MAC",
+                 esp_err_to_name(err));
+        esp_efuse_mac_get_default(mac);
+    }
     // HMID: letzte 3 Bytes der MAC (eindeutig pro Gerät, nicht 0xCAFE42-Stub).
     S.hmid[0] = mac[3];
     S.hmid[1] = mac[4];

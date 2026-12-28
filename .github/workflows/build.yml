@@ -1,0 +1,46 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  host-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Protokoll-Tests
+        run: firmware/test_host/run.sh
+      - name: Web-Assets aktuell?
+        run: |
+          cd firmware/web
+          for f in index.html app.css app.js; do
+            gunzip -c "$f.gz" | cmp - "$f" || { echo "$f.gz ist veraltet: gzip -9 -n -c $f > $f.gz"; exit 1; }
+          done
+
+  esp32p4:
+    runs-on: ubuntu-latest
+    container: espressif/idf:v5.5.7
+    steps:
+      - uses: actions/checkout@v4
+      - name: Firmware bauen
+        shell: bash
+        run: |
+          . "$IDF_PATH/export.sh"
+          cd firmware
+          export SDKCONFIG_DEFAULTS=sdkconfig.p4.defaults
+          idf.py -B build-esp32p4 set-target esp32p4 build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rfnethm-esp32p4
+          path: |
+            firmware/build-esp32p4/rfnethm.bin
+            firmware/build-esp32p4/bootloader/bootloader.bin
+            firmware/build-esp32p4/partition_table/partition-table.bin
+            firmware/build-esp32p4/ota_data_initial.bin
+            firmware/build-esp32p4/flash_args

@@ -9,6 +9,7 @@
 #include <string.h>
 #include <time.h>
 
+#include "sdkconfig.h"
 #include "esp_log.h"
 #include "esp_http_client.h"
 #include "esp_crt_bundle.h"
@@ -20,6 +21,13 @@
 #include "version.h"
 
 static const char *TAG = "ota_check";
+
+// install.busware.de liefert ausschließlich ESP32-S3-Images aus.
+#if CONFIG_IDF_TARGET_ESP32S3
+#define HAVE_RELEASE_CHANNEL 1
+#else
+#define HAVE_RELEASE_CHANNEL 0
+#endif
 
 #define MAX_RESP_BYTES   2048   // manifest.json ist ~500 B — 2K reicht mit headroom
 #define VER_STR_MAX      24
@@ -44,7 +52,7 @@ static void mtx_ensure(void)
     if (!s_mtx) {
         s_mtx = xSemaphoreCreateMutex();
         // Default-state — current_ver wird beim ersten refresh() gesetzt.
-        s_state.state = OTA_CHECK_IDLE;
+        s_state.state = HAVE_RELEASE_CHANNEL ? OTA_CHECK_IDLE : OTA_CHECK_DISABLED;
         snprintf(s_state.current_ver, sizeof(s_state.current_ver),
                  "%s", FW_VERSION_STRING);
         s_state.latest_ver[0] = '\0';
@@ -103,6 +111,7 @@ static esp_err_t http_event_cb(esp_http_client_event_t *evt)
 esp_err_t ota_check_refresh(void)
 {
     mtx_ensure();
+    if (!HAVE_RELEASE_CHANNEL) return ESP_ERR_NOT_SUPPORTED;
 
     xSemaphoreTake(s_mtx, portMAX_DELAY);
     s_state.state    = OTA_CHECK_CHECKING;
@@ -211,6 +220,7 @@ static const char *state_name(ota_check_state_t s)
         case OTA_CHECK_UP_TO_DATE:  return "up_to_date";
         case OTA_CHECK_AVAILABLE:   return "available";
         case OTA_CHECK_ERROR:       return "error";
+        case OTA_CHECK_DISABLED:    return "disabled";
     }
     return "?";
 }

@@ -44,6 +44,9 @@ if(IDF_TARGET STREQUAL "esp32p4")
         RFNETHM_UART_TX_GPIO=37
         RFNETHM_UART_RX_GPIO=6
         RFNETHM_RPI_RESET_GPIO=53
+        # Kein HM-MOD-RPI-PCB-Reset: GPIO16 (S3-Pin) gehört am DEV-KIT zur
+        # SDIO-Verbindung des ESP32-C6 und darf nicht angesteuert werden.
+        RFNETHM_HMMOD_RESET_GPIO=-1
         # RPI-RF-MOD-RGB-LED, Header-Pins 36/38/40 des Waveshare DEV-KIT.
         # GPIO45 ist dort zugleich der SD-Karten-Power-Enable (Q1) — ohne
         # SD-Karte folgenlos.  Pin 32 (BTN) = GPIO54 = C6_EN, bleibt unbedient.

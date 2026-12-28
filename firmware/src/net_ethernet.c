@@ -50,6 +50,12 @@ static void net_event_handler(void *arg, esp_event_base_t base,
             xEventGroupClearBits(s_events, ETH_GOT_IP);
             ESP_LOGW(TAG, "Ethernet link down");
         }
+    } else if (base == IP_EVENT && id == IP_EVENT_ETH_LOST_IP) {
+        // DHCP-Lease abgelaufen, ohne dass der Link weg war.
+        s_connected = false;
+        snprintf(s_ip, sizeof(s_ip), "0.0.0.0");
+        xEventGroupClearBits(s_events, ETH_GOT_IP);
+        ESP_LOGW(TAG, "Ethernet lost its IPv4 address");
     } else if (base == IP_EVENT && id == IP_EVENT_ETH_GOT_IP) {
         const ip_event_got_ip_t *event = data;
         snprintf(s_ip, sizeof(s_ip), IPSTR, IP2STR(&event->ip_info.ip));
@@ -63,10 +69,15 @@ esp_err_t net_init(void)
 {
     esp_err_t err = nvs_flash_init();
     if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-        ESP_RETURN_ON_ERROR(nvs_flash_erase(), TAG, "NVS erase failed");
-        ESP_RETURN_ON_ERROR(nvs_flash_init(), TAG, "NVS init failed");
-    } else if (err != ESP_OK) {
-        return err;
+        err = nvs_flash_erase();
+        if (err == ESP_OK) err = nvs_flash_init();
+    }
+    if (err != ESP_OK) {
+        // Ohne NVS fehlen nur Wartungs-Token und AES-Keys.  Das Netz muss
+        // trotzdem hochkommen: Die Sinks öffnen ihre Sockets ungeprüft, und
+        // ohne esp_netif_init() endet das in einem Assert (Boot-Schleife).
+        ESP_LOGE(TAG, "NVS unavailable (%s) - continuing without it",
+                 esp_err_to_name(err));
     }
 
     err = esp_netif_init();
@@ -123,6 +134,9 @@ esp_err_t net_init(void)
     ESP_RETURN_ON_ERROR(esp_event_handler_register(IP_EVENT, IP_EVENT_ETH_GOT_IP,
                                                    net_event_handler, NULL), TAG,
                         "Register IP handler failed");
+    ESP_RETURN_ON_ERROR(esp_event_handler_register(IP_EVENT, IP_EVENT_ETH_LOST_IP,
+                                                   net_event_handler, NULL), TAG,
+                        "Register lost-IP handler failed");
     ESP_RETURN_ON_ERROR(esp_eth_start(s_eth), TAG, "Start Ethernet failed");
     ESP_LOGI(TAG, "Ethernet started; waiting for DHCP on RJ45");
     return ESP_OK;
@@ -142,3 +156,5 @@ esp_err_t net_scan(net_scan_entry_t *out, size_t cap, size_t *got)
 { (void)out; (void)cap; if (got) *got = 0; return ESP_ERR_NOT_SUPPORTED; }
 esp_err_t net_clear_creds(void) { return ESP_ERR_NOT_SUPPORTED; }
 bool net_has_creds(void) { return false; }
+bool net_is_ethernet(void) { return true; }
+const char *net_ifkey(void) { return "ETH_DEF"; }

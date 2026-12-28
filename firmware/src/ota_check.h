@@ -31,11 +31,16 @@ typedef enum {
     OTA_CHECK_UP_TO_DATE = 2, // available <= current
     OTA_CHECK_AVAILABLE = 3,  // available > current
     OTA_CHECK_ERROR     = 4,  // fetch oder parse fehlgeschlagen
+    OTA_CHECK_DISABLED  = 5,  // kein Release-Kanal für dieses Ziel (P4)
 } ota_check_state_t;
 
 // One-shot online-Refresh.  Macht synchron einen HTTPS-Pull der
 // manifest.json, parsed das `version`-Feld, vergleicht.  Setzt den
 // internen state-Snapshot und returnt ESP_OK bei Erfolg.
+//
+// Auf dem ESP32-P4 ohne Netzwerkzugriff ESP_ERR_NOT_SUPPORTED: Das Manifest
+// beschreibt nur ESP32-S3-Images, ein Vergleich würde ein nicht passendes
+// Update anbieten.
 //
 // Blockiert für ~1-3 s typisch.  Web-Handler ruft das synchron auf,
 // das ist ok bei recv_wait_timeout=30.

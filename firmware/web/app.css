@@ -794,3 +794,9 @@ button:disabled {
 .led-dot.b.on { background: #3b82f6; border-color: #3b82f6; box-shadow: 0 0 6px #3b82f6; }
 .led-dots.led-disabled { opacity: .35; cursor: default; }
 .led-src { color: var(--muted); font-weight: 400; font-size: 0.75rem; }
+
+/* Ziel-abhängige Teile: body.target-eth setzt app.js auf dem ESP32-P4. */
+.only-eth { display: none; }
+body.target-eth .only-eth { display: inline; }
+body.target-eth .not-eth { display: none; }
+body.target-eth .grid-rf-dual { grid-template-columns: 1fr; }

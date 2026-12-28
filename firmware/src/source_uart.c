@@ -8,7 +8,7 @@
 //
 //   UART1 TX → eQ3-Pin 8  → Modul-RX (P4: GPIO37; S3 wiring: GPIO17)
 //   UART1 RX ← eQ3-Pin 10 ← Modul-TX (P4 adapter: GPIO6; S3 wiring: GPIO18)
-//   GPIO16 → eQ3-Pin 12 → HM-MOD-RPI-PCB RST (TRX1.4 C2CK/RST, active LOW)
+//   GPIO16 (nur S3) → eQ3-Pin 12 → HM-MOD-RPI-PCB RST (TRX1.4 C2CK/RST, active LOW)
 //   eQ3-Pin 35 → RPI-RF-MOD RST (P4: GPIO53; S3 wiring: GPIO7)
 //
 // Boot-Probe:
@@ -52,7 +52,10 @@ static const char *TAG = "src-uart";
 #endif
 #define PIN_TX           RFNETHM_UART_TX_GPIO
 #define PIN_RX           RFNETHM_UART_RX_GPIO
-#define PIN_RST_HMMOD    16   // eQ3-Pin 12 (HM-MOD-RPI-PCB)
+#ifndef RFNETHM_HMMOD_RESET_GPIO
+#define RFNETHM_HMMOD_RESET_GPIO 16
+#endif
+#define PIN_RST_HMMOD    RFNETHM_HMMOD_RESET_GPIO // eQ3-Pin 12 (HM-MOD-RPI-PCB), -1 = nicht beschaltet
 #define PIN_RST_RPIRF    RFNETHM_RPI_RESET_GPIO // eQ3-Pin 35 (RPI-RF-MOD alt)
 
 #define UART_NUM         UART_NUM_1
@@ -154,6 +157,7 @@ static void reset_pulse_pol(int pin, int active_high)
 // Hält pin im asserted-reset Zustand (Modul soll stumm bleiben).
 static void hold_in_reset(int pin, int active_high)
 {
+    if (pin < 0) return;
     cfg_gpio_out(pin, active_high ? 1 : 0);
 }
 
@@ -200,7 +204,11 @@ static void uart_frame_cb(void *ctx, uint8_t dst, uint8_t cnt,
       : dst == HMU_DST_COMMON   ? "COMMON"
       : dst == HMU_DST_DUAL_ERR ? "DUAL_ERR"
       :                           "?";
-    ESP_LOGI(TAG, "FRAME OK  dst=0x%02X (%s)  cnt=0x%02X  payload[%u]",
+    // DEBUG statt INFO: Im Betrieb kommen laufend Frames, sie würden den
+    // 128-Zeilen-Ring der WebUI-Konsole in Minuten durchspülen.  Die Anzahl
+    // steht in /api/status (uart.frames_ok).
+    (void)dst_label;
+    ESP_LOGD(TAG, "FRAME OK  dst=0x%02X (%s)  cnt=0x%02X  payload[%u]",
              dst, dst_label, cnt, (unsigned)plen);
 
     if (dst == HMU_DST_DUAL_ERR) {
@@ -309,6 +317,7 @@ static module_family_t family_from_tag(const char *tag)
 // geantwortet hat.
 static void remember_rst(int pin, int active_high)
 {
+    if (pin < 0) return;
     S.rst_pin         = pin;
     S.rst_active_high = active_high;
     S.rst_known       = true;
@@ -333,14 +342,17 @@ static bool reset_and_get_banner(boot_event_t *ev_out)
     drain_boot_q();
     *ev_out = (boot_event_t){ .klass = BOOT_TAG_NONE };
 
-    // Phase 1: HM-MOD testen, RPI-RF-MOD im assert-reset
-    hold_in_reset(PIN_RST_RPIRF, POL_RPI_RF);
-    ESP_LOGI(TAG, "Phase 1: HM-MOD-RST GPIO%d active-LOW (RPI-RF-MOD held in reset)",
-             PIN_RST_HMMOD);
-    if (try_reset_get_banner(PIN_RST_HMMOD, POL_HM_MOD, 600, ev_out)) {
-        ESP_LOGW(TAG, "Banner via HM-MOD-RST — Modul ist HM-MOD-Familie");
-        remember_rst(PIN_RST_HMMOD, POL_HM_MOD);
-        return true;
+    // Phase 1: HM-MOD testen, RPI-RF-MOD im assert-reset.  Entfällt, wenn das
+    // Board keinen HM-MOD-Reset hat (P4).
+    if (PIN_RST_HMMOD >= 0) {
+        hold_in_reset(PIN_RST_RPIRF, POL_RPI_RF);
+        ESP_LOGI(TAG, "Phase 1: HM-MOD-RST GPIO%d active-LOW (RPI-RF-MOD held in reset)",
+                 PIN_RST_HMMOD);
+        if (try_reset_get_banner(PIN_RST_HMMOD, POL_HM_MOD, 600, ev_out)) {
+            ESP_LOGW(TAG, "Banner via HM-MOD-RST — Modul ist HM-MOD-Familie");
+            remember_rst(PIN_RST_HMMOD, POL_HM_MOD);
+            return true;
+        }
     }
 
     // Phase 2: RPI-RF-MOD testen, HM-MOD im assert-reset
@@ -473,12 +485,29 @@ static bool boot_probe(uint8_t *cnt_io)
 
 // ───── RX-Pump-Task ────────────────────────────────────────────────────
 
+// Blockiert bis zu 100 ms auf das erste Byte und holt dann nur ab, was schon
+// da ist.  uart_read_bytes() mit voller Pufferlänge wartet dagegen nach JEDEM
+// Frame die 100 ms ab, weil der Puffer selten voll wird: Jede Modul-Antwort
+// käme entsprechend später bei der CCU an.  Der UART-Treiber liefert an der
+// Frame-Grenze (RX-Timeout), ein kurzer Frame bleibt also ein Stück.
+static int rx_read_chunk(uint8_t *buf, size_t cap)
+{
+    int rd = uart_read_bytes(UART_NUM, buf, 1, pdMS_TO_TICKS(100));
+    if (rd <= 0) return rd;
+
+    size_t avail = 0;
+    if (uart_get_buffered_data_len(UART_NUM, &avail) != ESP_OK || avail == 0) return rd;
+    if (avail > cap - 1) avail = cap - 1;
+    int more = uart_read_bytes(UART_NUM, buf + 1, avail, 0);
+    return more > 0 ? rd + more : rd;
+}
+
 static void uart_rx_task(void *arg)
 {
     (void)arg;
     static uint8_t buf[256];
     while (1) {
-        int rd = uart_read_bytes(UART_NUM, buf, sizeof(buf), pdMS_TO_TICKS(100));
+        int rd = rx_read_chunk(buf, sizeof(buf));
 
         // Flash-Lock-Idle-Timeout prüfen (auch wenn 0 bytes ankamen)
         if (S.flash_lock && S.flash_lock_us > 0) {
@@ -621,7 +650,9 @@ source_t *source_uart_init(void)
     }
     uart_flush_input(UART_NUM);
 
-    xTaskCreate(uart_rx_task, "src-uart-rx", 4096, NULL, 5, NULL);
+    // 6 KB: Decoder (~0,5 KB CRC-Puffer) plus Fanout in alle Sinks
+    // (Legacy-Encoder ~1,6 KB, UDP-Paket, lwIP, Log-Hook) laufen hier.
+    xTaskCreate(uart_rx_task, "src-uart-rx", 6144, NULL, 5, NULL);
     xTaskCreate(init_task,    "src-uart-init", 4096, NULL, 4, NULL);
 
     return &S.source;
